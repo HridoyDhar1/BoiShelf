@@ -1,0 +1,589 @@
+import 'dart:async';
+
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:flutter/material.dart';
+import 'package:book/core/constant/app_color.dart';
+
+class ChatScreen extends StatefulWidget {
+  final String receiverId;
+  final String receiverName;
+  final String receiverImage;
+  final Map<String, dynamic> postData;
+  const ChatScreen({
+    super.key,
+    required this.receiverId,
+    required this.receiverName,
+    required this.receiverImage,
+    required this.postData,
+  });
+  factory ChatScreen.fromArgs(Map<String, dynamic>? args) {
+    args ??= {};
+    return ChatScreen(
+      receiverId: args['receiverId'] ?? '',
+      receiverName: args['receiverName'] ?? 'Unknown',
+      receiverImage: args['receiverImage'] ?? '',
+      postData: args['postData'] ?? {},
+    );
+  }
+
+  static const String name = 'chat_screen';
+  @override
+  State<ChatScreen> createState() => _ChatScreenState();
+}
+
+class _ChatScreenState extends State<ChatScreen> {
+  final TextEditingController _messageController = TextEditingController();
+  final currentUserId = FirebaseAuth.instance.currentUser!.uid;
+  bool _showPostPreview = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _markMessagesAsRead();
+  }
+
+  Future<void> _markMessagesAsRead() async {
+    try {
+      // Create normalized conversationId - always put smaller ID first
+      final ids = [currentUserId, widget.receiverId];
+      ids.sort();
+      final conversationId = '${ids[0]}_${ids[1]}';
+
+      // Mark unread messages as read
+      final unreadMessages = await FirebaseFirestore.instance
+          .collection('chats')
+          .where('conversationId', isEqualTo: conversationId)
+          .where('receiverId', isEqualTo: currentUserId)
+          .where('isRead', isEqualTo: false)
+          .get();
+
+      // Mark all unread messages as read
+      for (var doc in unreadMessages.docs) {
+        await doc.reference.update({'isRead': true});
+      }
+    } catch (e) {
+      print('Error marking messages as read: $e');
+    }
+  }
+
+  Stream<List<QueryDocumentSnapshot>> _getMessagesStream() {
+    // Create normalized conversationId - always put smaller ID first
+    final ids = [currentUserId, widget.receiverId];
+    ids.sort();
+    final normalizedId = '${ids[0]}_${ids[1]}';
+
+    // Also check old format for backward compatibility
+    final oldFormatId = '${currentUserId}_${widget.receiverId}';
+
+    print('DEBUG: Querying messages with normalizedId: $normalizedId');
+    print('DEBUG: Querying messages with oldFormatId: $oldFormatId');
+
+    final controller = StreamController<List<QueryDocumentSnapshot>>();
+
+    // Query normalized format
+    final normalizedStream = FirebaseFirestore.instance
+        .collection('chats')
+        .where('conversationId', isEqualTo: normalizedId)
+        .snapshots();
+
+    // Query old format (for backward compatibility)
+    final oldStream = FirebaseFirestore.instance
+        .collection('chats')
+        .where('conversationId', isEqualTo: oldFormatId)
+        .snapshots();
+
+    QuerySnapshot? normalizedSnap;
+    QuerySnapshot? oldSnap;
+
+    void emitMergedResult() {
+      try {
+        final allDocs = [...?normalizedSnap?.docs, ...?oldSnap?.docs];
+
+        print(
+          'DEBUG: Found ${normalizedSnap?.docs.length ?? 0} messages in normalized format',
+        );
+        print(
+          'DEBUG: Found ${oldSnap?.docs.length ?? 0} messages in old format',
+        );
+
+        // Remove duplicates and sort by timestamp
+        final uniqueDocs = <String, QueryDocumentSnapshot>{};
+        for (var doc in allDocs) {
+          uniqueDocs[doc.id] = doc;
+        }
+
+        final sortedDocs = uniqueDocs.values.toList();
+        sortedDocs.sort((a, b) {
+          final aTime =
+              (a['timestamp'] as Timestamp?)?.toDate() ?? DateTime(1970);
+          final bTime =
+              (b['timestamp'] as Timestamp?)?.toDate() ?? DateTime(1970);
+          return bTime.compareTo(aTime);
+        });
+
+        print('DEBUG: Total unique messages: ${sortedDocs.length}');
+
+        if (!controller.isClosed) {
+          controller.add(sortedDocs);
+        }
+      } catch (e) {
+        print('Error emitting merged result: $e');
+        if (!controller.isClosed) {
+          controller.addError(e);
+        }
+      }
+    }
+
+    final sub1 = normalizedStream.listen(
+      (snap) {
+        print('DEBUG: Normalized stream emitted with ${snap.docs.length} docs');
+        normalizedSnap = snap;
+        emitMergedResult();
+      },
+      onError: (e) {
+        print('Error in normalized stream: $e');
+        if (!controller.isClosed) {
+          controller.addError(e);
+        }
+      },
+    );
+
+    final sub2 = oldStream.listen(
+      (snap) {
+        print('DEBUG: Old format stream emitted with ${snap.docs.length} docs');
+        oldSnap = snap;
+        emitMergedResult();
+      },
+      onError: (e) {
+        print('Error in old format stream: $e');
+        if (!controller.isClosed) {
+          controller.addError(e);
+        }
+      },
+    );
+
+    controller.onCancel = () {
+      sub1.cancel();
+      sub2.cancel();
+    };
+
+    return controller.stream;
+  }
+
+  @override
+  void dispose() {
+    _messageController.dispose();
+    super.dispose();
+  }
+
+  void sendMessage() async {
+    if (_messageController.text.trim().isEmpty) return;
+
+    final messageText = _messageController.text.trim();
+    // Create normalized conversationId - always put smaller ID first
+    final ids = [currentUserId, widget.receiverId];
+    ids.sort();
+    final conversationId = '${ids[0]}_${ids[1]}';
+
+    print('DEBUG: Sending message with conversationId: $conversationId');
+    print('DEBUG: Current User ID: $currentUserId');
+    print('DEBUG: Receiver ID: ${widget.receiverId}');
+
+    try {
+      // Ensure conversation exists
+      final conversationRef = FirebaseFirestore.instance
+          .collection('conversations')
+          .doc(conversationId);
+
+      final conversationSnapshot = await conversationRef.get();
+
+      if (!conversationSnapshot.exists) {
+        // Create conversation if it doesn't exist
+        await conversationRef.set({
+          'participants': [currentUserId, widget.receiverId],
+          'lastMessage': messageText,
+          'lastUpdated': FieldValue.serverTimestamp(),
+          'bookName': widget.postData['book_name'] ?? '',
+          'bookId': widget.postData['bookId'] ?? '',
+        });
+        print('DEBUG: Created new conversation');
+      } else {
+        // Update existing conversation
+        await conversationRef.update({
+          'lastMessage': messageText,
+          'lastUpdated': FieldValue.serverTimestamp(),
+        });
+        print('DEBUG: Updated existing conversation');
+      }
+
+      // Add message to chats collection
+      await FirebaseFirestore.instance.collection('chats').add({
+        'senderId': currentUserId,
+        'receiverId': widget.receiverId,
+        'message': messageText,
+        'timestamp': FieldValue.serverTimestamp(),
+        'conversationId': conversationId,
+        'isRead': false,
+      });
+
+      print('DEBUG: Message added to chats collection');
+      _messageController.clear();
+    } catch (e) {
+      print('Error sending message: $e');
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Error sending message: $e')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        backgroundColor: AppColors.primaryYellow,
+        title: Row(
+          children: [const SizedBox(width: 10), Text(widget.receiverName)],
+        ),
+      ),
+      body: Container(
+        width: double.infinity,
+        height: double.infinity,
+        color: AppColors.backgroundColor,
+        child: Column(
+          children: [
+            // Post Preview - collapsible
+            if (_showPostPreview)
+              Container(
+                decoration: BoxDecoration(
+                  border: Border(
+                    bottom: BorderSide(
+                      color: AppColors.textSecondary.withValues(alpha: 0.3),
+                      width: 1,
+                    ),
+                  ),
+                ),
+                child: Column(
+                  children: [
+                    _buildPostPreview(),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 12, bottom: 8),
+                        child: GestureDetector(
+                          onTap: () => setState(() => _showPostPreview = false),
+                          child: Icon(
+                            Icons.close,
+                            color: AppColors.textSecondary,
+                            size: 20,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            // Messages List
+            Expanded(
+              child: StreamBuilder<List<QueryDocumentSnapshot>>(
+                stream: _getMessagesStream(),
+                builder: (context, snapshot) {
+                  if (snapshot.connectionState == ConnectionState.waiting) {
+                    return const Center(
+                      child: CircularProgressIndicator(
+                        valueColor: AlwaysStoppedAnimation<Color>(
+                          AppColors.primaryYellow,
+                        ),
+                      ),
+                    );
+                  }
+
+                  if (snapshot.hasError) {
+                    return Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            Icons.error_outline,
+                            size: 64,
+                            color: Colors.red[400],
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            'Error loading messages',
+                            style: TextStyle(
+                              color: Colors.red[400],
+                              fontSize: 16,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            child: Text(
+                              snapshot.error.toString(),
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: Colors.grey[500],
+                                fontSize: 12,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+
+                  if (!snapshot.hasData || snapshot.data!.isEmpty) {
+                    return Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            Icons.chat_bubble_outline,
+                            size: 64,
+                            color: Colors.grey[600],
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            'No messages yet',
+                            style: TextStyle(
+                              color: Colors.grey[500],
+                              fontSize: 16,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            'Start the conversation',
+                            style: TextStyle(
+                              color: Colors.grey[600],
+                              fontSize: 14,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
+
+                  final messages = snapshot.data!;
+
+                  return ListView.builder(
+                    reverse: true,
+                    itemCount: messages.length,
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 12,
+                      horizontal: 8,
+                    ),
+                    itemBuilder: (context, index) {
+                      final data = messages[index];
+                      final isMe = data['senderId'] == currentUserId;
+                      final message = data['message'] ?? '';
+                      final senderId = data['senderId'] ?? 'unknown';
+
+                      print(
+                        'DEBUG: Message $index - SenderId: $senderId, IsMe: $isMe, Message: $message',
+                      );
+
+                      return Align(
+                        alignment: isMe
+                            ? Alignment.centerRight
+                            : Alignment.centerLeft,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 10,
+                          ),
+                          margin: const EdgeInsets.symmetric(
+                            vertical: 6,
+                            horizontal: 12,
+                          ),
+                          decoration: BoxDecoration(
+                            color: isMe
+                                ? AppColors.primaryYellow
+                                : AppColors.cardBackground,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            message,
+                            style: TextStyle(
+                              color: isMe
+                                  ? Colors.black
+                                  : AppColors.textPrimary,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+            // Message Input
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: AppColors.cardBackground,
+                border: Border(
+                  top: BorderSide(
+                    color: AppColors.textSecondary.withValues(alpha: 0.2),
+                  ),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _messageController,
+                      decoration: InputDecoration(
+                        hintText: 'Type a message...',
+                        hintStyle: const TextStyle(
+                          color: AppColors.textSecondary,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(24),
+                          borderSide: const BorderSide(
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 10,
+                        ),
+                        filled: true,
+                        fillColor: AppColors.backgroundColor,
+                      ),
+                      style: const TextStyle(color: AppColors.textPrimary),
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) => sendMessage(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    decoration: const BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: AppColors.primaryYellow,
+                    ),
+                    child: IconButton(
+                      icon: const Icon(Icons.send, color: Colors.black),
+                      onPressed: sendMessage,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPostPreview() {
+    final post = widget.postData;
+
+    // Extract data with fallbacks
+    final bookName = post['book_name'] ?? post['bookName'] ?? 'Book';
+    final price = post['price'] ?? 0.0;
+    // Use condition field, fallback to category, then Unknown
+    final condition =
+        (post['condition'] != null && post['condition'].toString().isNotEmpty)
+        ? post['condition']
+        : (post['category'] ?? 'Not Specified');
+    final images = post['images'] as List? ?? [];
+
+    // Simple card - no complex async logic
+    return Container(
+      margin: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppColors.cardBackground,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: AppColors.primaryYellow, width: 1),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Book Image
+          if (images.isNotEmpty)
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: Image.network(
+                images[0],
+                height: 140,
+                width: double.infinity,
+                fit: BoxFit.cover,
+                errorBuilder: (context, error, stackTrace) {
+                  return Container(
+                    height: 140,
+                    width: double.infinity,
+                    decoration: BoxDecoration(
+                      color: AppColors.backgroundColor,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: const Icon(
+                      Icons.image_not_supported,
+                      color: AppColors.textSecondary,
+                      size: 40,
+                    ),
+                  );
+                },
+              ),
+            )
+          else
+            Container(
+              height: 140,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: AppColors.backgroundColor,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Icon(
+                Icons.image_not_supported,
+                color: AppColors.textSecondary,
+                size: 40,
+              ),
+            ),
+          const SizedBox(height: 12),
+          // Book Title
+          Text(
+            bookName,
+            style: const TextStyle(
+              fontWeight: FontWeight.bold,
+              fontSize: 15,
+              color: AppColors.textPrimary,
+            ),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 8),
+          // Price
+          Text(
+            '৳ ${price is num ? price.toStringAsFixed(0) : price.toString()}',
+            style: const TextStyle(
+              color: AppColors.primaryYellow,
+              fontSize: 14,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 6),
+          // Condition
+          if (condition.isNotEmpty && condition != 'Not Specified')
+            Text(
+              'Condition: $condition',
+              style: const TextStyle(
+                color: AppColors.primaryYellow,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            )
+          else
+            Text(
+              'Condition: $condition',
+              style: const TextStyle(
+                color: AppColors.textSecondary,
+                fontSize: 12,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}

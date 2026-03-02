@@ -1,0 +1,276 @@
+# Docker Compose configuration for BoiShelf backend with Redis and Celery.
+# Runs Redis broker, FastAPI server, and multiple Celery workers.
+
+version: '3.8'
+
+services:
+  # Redis: Message broker and cache for async tasks
+  # PHASE 1: For production scale, migrate to Cloud Memorystore (GCP) or Redis Cluster
+  redis:
+    image: redis:7-alpine
+    container_name: boishelf-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --requirepass boishelf_redis_pass --maxmemory 4gb --maxmemory-policy allkeys-lru --timeout 300 --tcp-keepalive 60
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    environment:
+      - REDIS_PASSWORD=boishelf_redis_pass
+    networks:
+      - boishelf_network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 2G
+
+  # FastAPI: Web server
+  fastapi:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: boishelf-api
+    ports:
+      - "8000:8000"
+    environment:
+      - CELERY_BROKER_URL=redis://:boishelf_redis_pass@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:boishelf_redis_pass@redis:6379/1
+      - FIRESTORE_CREDENTIALS=/app/firebase-credentials.json
+      - PYTHONUNBUFFERED=1
+      # PHASE 1: Scale improvements
+      - RATE_LIMIT_ENABLED=true
+      - RATE_LIMIT_STORAGE=redis
+      - CACHE_TTL_SECONDS=300
+      - DISTRIBUTED_CACHE_ENABLED=true
+      - CDN_DOMAIN=${CDN_DOMAIN:-api.yourdomain.com}
+      - FIRESTORE_REGION=${FIRESTORE_REGION:-us-central1}
+      - ENABLE_METRICS=true
+      - LOG_LEVEL=INFO
+    volumes:
+      - ./:/app
+      - ./firebase-credentials.json:/app/firebase-credentials.json
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --workers 4
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - boishelf_network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+  # Celery Worker: Processes audio generation tasks
+  celery_audio_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: boishelf-celery-audio
+    environment:
+      - CELERY_BROKER_URL=redis://:boishelf_redis_pass@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:boishelf_redis_pass@redis:6379/1
+      - FIRESTORE_CREDENTIALS=/app/firebase-credentials.json
+      - PYTHONUNBUFFERED=1
+      - WORKER_TYPE=audio
+      - LOG_LEVEL=INFO
+    volumes:
+      - ./:/app
+      - ./firebase-credentials.json:/app/firebase-credentials.json
+    command: celery -A app.tasks worker --queue audio --loglevel=info --concurrency=2 --max-tasks-per-child=1000 --time-limit=600 --soft-time-limit=580
+    depends_on:
+      - redis
+      - fastapi
+    networks:
+      - boishelf_network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+  # Celery Worker: Processes notes generation tasks
+  celery_notes_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: boishelf-celery-notes
+    environment:
+      - CELERY_BROKER_URL=redis://:boishelf_redis_pass@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:boishelf_redis_pass@redis:6379/1
+      - FIRESTORE_CREDENTIALS=/app/firebase-credentials.json
+      - PYTHONUNBUFFERED=1
+      - WORKER_TYPE=notes
+      - LOG_LEVEL=INFO
+    volumes:
+      - ./:/app
+      - ./firebase-credentials.json:/app/firebase-credentials.json
+    command: celery -A app.tasks worker --queue notes --loglevel=info --concurrency=2 --max-tasks-per-child=1000 --time-limit=300 --soft-time-limit=280
+    depends_on:
+      - redis
+      - fastapi
+    networks:
+      - boishelf_network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+
+  # Celery Worker: Processes full PDF processing tasks
+  celery_processing_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: boishelf-celery-processing
+    environment:
+      - CELERY_BROKER_URL=redis://:boishelf_redis_pass@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:boishelf_redis_pass@redis:6379/1
+      - FIRESTORE_CREDENTIALS=/app/firebase-credentials.json
+      - PYTHONUNBUFFERED=1
+      - WORKER_TYPE=processing
+      - LOG_LEVEL=INFO
+    volumes:
+      - ./:/app
+      - ./firebase-credentials.json:/app/firebase-credentials.json
+    command: celery -A app.tasks worker --queue processing --loglevel=info --concurrency=1 --max-tasks-per-child=500 --time-limit=1800 --soft-time-limit=1700
+    depends_on:
+      - redis
+      - fastapi
+    networks:
+      - boishelf_network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '1'
+          memory: 1G
+
+  # Celery Beat: Scheduler for periodic tasks
+  # NOTE: In production, only run ONE instance. Use GKE pod affinity to ensure single replica.
+  celery_beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: boishelf-celery-beat
+    environment:
+      - CELERY_BROKER_URL=redis://:boishelf_redis_pass@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:boishelf_redis_pass@redis:6379/1
+      - FIRESTORE_CREDENTIALS=/app/firebase-credentials.json
+      - PYTHONUNBUFFERED=1
+      - LOG_LEVEL=INFO
+    volumes:
+      - ./:/app
+      - ./firebase-credentials.json:/app/firebase-credentials.json
+    command: celery -A app.tasks beat --loglevel=info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    depends_on:
+      - redis
+      - fastapi
+    networks:
+      - boishelf_network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+
+volumes:
+  redis_data:
+    driver: local
+
+networks:
+  boishelf_network:
+    driver: bridge
+
+# ============================================================
+# PHASE 1: PRODUCTION SCALING GUIDE
+# ============================================================
+#
+# LOCAL DEVELOPMENT (current):
+#   docker-compose up
+#   - Best for testing locally
+#   - Single Redis instance (dev-only)
+#   - All services on one machine
+#
+# PRODUCTION DEPLOYMENT ON GCP (Quick & Cheap):
+#
+# 1. REDIS: Use Cloud Memorystore (managed)
+#    Replace docker service with:
+#    gcloud redis instances create boishelf-redis \
+#      --size=8 --region=us-central1 --tier=standard
+#    Set CELERY_BROKER_URL env var to the endpoint
+#
+# 2. API: Deploy to Cloud Run (auto-scaling)
+#    gcloud run deploy boishelf-api \
+#      --image gcr.io/PROJECT/boishelf-api:latest \
+#      --memory 1Gi --cpu 1 \
+#      --min-instances 3 --max-instances 20
+#
+# 3. WORKERS: Deploy to GKE with HPA
+#    kubectl apply -f k8s-manifests.yaml
+#    Auto-scales from min to max replicas based on CPU
+#
+# 4. MONITORING: Cloud Logging + Cloud Monitoring
+#    - Dashboards auto-created
+#    - Alerts configured
+#    - Metric export to Prometheus
+#
+# ESTIMATED COST (100K-500K users):
+#   Cloud Run API:      $0 (scales to your needs)
+#   GKE Workers:        $100-200/month
+#   Memorystore Redis:  $150-200/month
+#   Firestore:          $50-150/month
+#   Cloud CDN:          Variable (pay per GB)
+#   ──────────────────────────────────
+#   TOTAL:              ~$400-700/month
+#
+# SCALING MILESTONES:
+#   ✅ 0-50K users:   Current setup (tested)
+#   ⚠️  50K-100K:    Start Phase 1 if not done
+#   ⚠️  100K-500K:   All Phase 1 components
+#   ❌ 500K+:         Need Phase 2 (multi-region)
+#
+# NEXT STEPS:
+# 1. Create GCP project if needed
+# 2. Set up Cloud Memorystore for Redis
+# 3. Update env vars in docker-compose
+# 4. Deploy to Cloud Run / GKE
+# 5. Monitor with Cloud Logging
+#
+# DOCS:
+# - See: SCALABILITY_FOR_MILLIONS_ASSESSMENT.md
+# - See: PHASE_1_ACTION_PLAN.md
+# - See: PHASE_1_TECHNICAL_GUIDE.md
